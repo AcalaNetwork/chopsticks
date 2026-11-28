@@ -202,12 +202,10 @@ export class Api {
         .then((values) => _.zip(keys, values) as [HexString, HexString | null][])
         .catch(retryOnError)
     }
-    // main storage key, use state_getStorageAt
-    const params: any[] = [keys]
-    if (hash) params.push(hash)
+    const params = hash ? [keys, hash] : [keys]
     return this.#provider
-      .send<HexString[]>('state_queryStorageAt', params, !!hash)
-      .then((result) => (result[0]?.['changes'] as [HexString, HexString | null][]) || [])
+      .send<{ changes: [HexString, HexString | null][] }[]>('state_queryStorageAt', params, !!hash)
+      .then((result) => result[0]?.changes ?? [])
       .catch(retryOnError)
   }
 

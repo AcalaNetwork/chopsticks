@@ -6,6 +6,7 @@ import type {
 } from '@polkadot/rpc-provider/types'
 import type { HexString } from '@polkadot/util/types'
 import { EventEmitter } from 'eventemitter3'
+import _ from 'lodash'
 
 import { defaultLogger, isPrefixedChildKey } from './index.js'
 import { type Genesis, genesisSchema } from './schema/index.js'
@@ -22,6 +23,7 @@ export class GenesisProvider implements ProviderInterface {
 
   #genesis: Genesis
   #stateRoot: Promise<HexString>
+  readonly #storageKeys: HexString[]
 
   public genesisHeaderLogs: HexString[] = []
 
@@ -34,24 +36,10 @@ export class GenesisProvider implements ProviderInterface {
    */
   constructor(genesis: Genesis) {
     this.#genesis = genesisSchema.parse(genesis)
-    this.#stateRoot = calculateStateRoot(
-      Object.entries(this.#genesis.genesis.raw.top).reduce(
-        (accu, item) => {
-          accu.push(item as any)
-          return accu
-        },
-        [] as [HexString, HexString][],
-      ),
-      1,
-    )
-
-    this.#isReadyPromise = new Promise((resolve, reject): void => {
-      this.#eventemitter.once('connected', (): void => {
-        resolve()
-      })
-      this.#eventemitter.once('error', reject)
-      this.connect()
-    })
+    const storage = this.#genesis.genesis.raw.top
+    this.#storageKeys = Object.keys(storage).sort() as HexString[]
+    this.#stateRoot = calculateStateRoot(Object.entries(storage) as [HexString, HexString][], 1)
+    this.#isReadyPromise = this.connect()
   }
 
   get isClonable(): boolean {
@@ -117,6 +105,22 @@ export class GenesisProvider implements ProviderInterface {
     }
   }
 
+  #getKeysPaged(prefix: HexString, size: number, start?: HexString) {
+    if (isPrefixedChildKey(prefix)) {
+      defaultLogger.warn({ prefix, start }, 'genesis child storage not supported')
+      return []
+    }
+    const index =
+      start && start >= prefix ? _.sortedLastIndex(this.#storageKeys, start) : _.sortedIndex(this.#storageKeys, prefix)
+    const keys: HexString[] = []
+    for (let i = index; i < this.#storageKeys.length && keys.length < size; i++) {
+      const key = this.#storageKeys[i]
+      if (!key.startsWith(prefix)) break
+      keys.push(key)
+    }
+    return keys
+  }
+
   get _jsCallback(): JsCallback {
     const storage = this.#genesis.genesis.raw.top
     return {
@@ -128,19 +132,7 @@ export class GenesisProvider implements ProviderInterface {
         }
         return storage[key]
       },
-      getNextKey: async (prefix: HexString, key: HexString) => {
-        if (isPrefixedChildKey(key)) {
-          defaultLogger.warn({ prefix, key }, 'genesis child storage not supported')
-          return undefined
-        }
-        return Object.keys(storage).find((k) => {
-          if (!k.startsWith(prefix)) return false
-          if (key.length > prefix.length) {
-            return k > key
-          }
-          return true
-        })
-      },
+      getNextKey: async (prefix: HexString, key: HexString) => this.#getKeysPaged(prefix, 1, key)[0],
     }
   }
 
@@ -163,33 +155,19 @@ export class GenesisProvider implements ProviderInterface {
       case 'state_getKeysPaged':
       case 'state_getKeysPagedAt': {
         if (params.length < 2) throw Error('invalid params')
-        const [prefix, size, start] = params as [HexString, number, HexString?]
-        let startKey = start || prefix
-        const keys: string[] = []
-        while (keys.length < size) {
-          const nextKey = await this._jsCallback.getNextKey(prefix, startKey)
-          if (!nextKey) break
-          keys.push(nextKey)
-          startKey = nextKey as HexString
-        }
-        return keys
+        const [prefix, size, start] = params as [HexString | null, number, HexString?]
+        return this.#getKeysPaged(prefix ?? '0x', size, start)
       }
       case 'state_getStorage':
       case 'state_getStorageAt': {
         if (params.length < 1) throw Error('invalid params')
-        return this.#genesis.genesis.raw.top[params[0] as HexString]
+        return this.#genesis.genesis.raw.top[params[0] as HexString] ?? null
       }
       case 'state_queryStorageAt': {
-        if (params.length < 2) throw Error('invalid params')
-        const [keys, hash] = params as [HexString[], HexString]
-        const values: string[] = []
-        for (const key of keys) {
-          const storage = this.#genesis.genesis.raw.top[key as HexString]
-          if (storage) {
-            values.push(storage)
-          }
-        }
-        return { block: hash, changes: values }
+        if (params.length < 1) throw Error('invalid params')
+        const [keys, hash] = params as [HexString[], HexString?]
+        const changes = keys.map((key) => [key, this.#genesis.genesis.raw.top[key] ?? null])
+        return [{ block: hash ?? this.blockHash, changes }]
       }
       default:
         throw Error(`${method} not implemented`)
