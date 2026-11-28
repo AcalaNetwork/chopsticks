@@ -3,6 +3,7 @@ import {
   connectParachains,
   connectVertical,
   defaultLogger,
+  defer,
   environment,
   fetchConfig,
   type StorageValues,
@@ -24,6 +25,7 @@ const logger = defaultLogger.child({ name: 'utils' })
 // Re-exported from `@acala-network/chopsticks` (lives there because the CLI needs it).
 export { type BridgeHandle, type ConnectBridgeHubsConfig, connectBridgeHubs } from '@acala-network/chopsticks'
 export * from './signFake.js'
+export { defer }
 
 /**
  * Configuration options for setting up a blockchain network instance
@@ -223,19 +225,6 @@ export const setupNetworks = async (networkOptions: Partial<Record<string, Confi
   }
 
   return ret
-}
-
-/**
- * Creates a deferred promise that can be resolved or rejected from outside
- * @returns Object containing promise, resolve function, and reject function
- */
-export function defer<T>() {
-  const deferred = {} as { resolve: (value: any) => void; reject: (reason: any) => void; promise: Promise<T> }
-  deferred.promise = new Promise((resolve, reject) => {
-    deferred.resolve = resolve
-    deferred.reject = reject
-  })
-  return deferred
 }
 
 /**

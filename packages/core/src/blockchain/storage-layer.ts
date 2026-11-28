@@ -4,7 +4,7 @@ import _ from 'lodash'
 import type { Api } from '../api.js'
 import type { Database } from '../database.js'
 import { defaultLogger } from '../logger.js'
-import { CHILD_PREFIX_LENGTH, isPrefixedChildKey, PREFIX_LENGTH } from '../utils/index.js'
+import { CHILD_PREFIX_LENGTH, isPrefixedChildKey, PREFIX_LENGTH, splitChildKey } from '../utils/index.js'
 import KeyCache from '../utils/key-cache.js'
 
 const logger = defaultLogger.child({ name: 'layer' })
@@ -61,7 +61,7 @@ export class RemoteStorageLayer implements StorageLayerProvider {
 
   async get(key: string, _cache: boolean): Promise<StorageValue> {
     if (this.#db) {
-      const res = await this.#db.queryStorage(this.#at as HexString, key as HexString)
+      const res = await this.#db.queryStorage(this.#at, key as HexString)
       if (res) {
         return res.value ?? undefined
       }
@@ -74,7 +74,9 @@ export class RemoteStorageLayer implements StorageLayerProvider {
     const fetch = this.#api
       .getStorage(key, this.#at)
       .then((data) => {
-        this.#db?.saveStorage(this.#at as HexString, key as HexString, data)
+        void this.#db
+          ?.saveStorage(this.#at, key as HexString, data)
+          .catch((err) => logger.warn({ err, key }, 'Failed to cache storage'))
         return data ?? undefined
       })
       .finally(() => {
@@ -85,46 +87,36 @@ export class RemoteStorageLayer implements StorageLayerProvider {
   }
 
   async getMany(keys: string[], _cache: boolean): Promise<StorageValue[]> {
-    const result: StorageValue[] = []
-    let pending = keys.map((key, idx) => ({ key, idx }))
-
-    if (this.#db) {
-      const results = await Promise.all(
-        pending.map(({ key }) => this.#db!.queryStorage(this.#at as HexString, key as HexString)),
-      )
-
-      const oldPending = pending
-      pending = []
-      results.forEach((res, idx) => {
-        if (res) {
-          result[idx] = res.value ?? undefined
-        } else {
-          pending.push({ key: oldPending[idx].key, idx })
-        }
-      })
-    }
-
-    if (pending.length) {
-      logger.trace({ at: this.#at, keys }, 'RemoteStorageLayer getMany')
-      const data = await this.#api.getStorageBatch(
-        '0x',
-        pending.map(({ key }) => key as HexString),
-        this.#at,
-      )
-      data.forEach(([, res], idx) => {
-        result[pending[idx].idx] = res ?? undefined
-      })
-
-      if (this.#db?.saveStorageBatch) {
-        this.#db?.saveStorageBatch(data.map(([key, value]) => ({ key, value, blockHash: this.#at })))
-      } else if (this.#db) {
-        data.forEach(([key, value]) => {
-          this.#db?.saveStorage(this.#at, key, value)
-        })
+    const db = this.#db
+    const uniqueKeys = [...new Set(keys as HexString[])]
+    const values = new Map<string, string | null>()
+    if (db) {
+      const cached = await Promise.all(uniqueKeys.map((key) => db.queryStorage(this.#at, key)))
+      for (const entry of cached) {
+        if (entry) values.set(entry.key, entry.value)
       }
     }
 
-    return result
+    const missing = uniqueKeys.filter((key) => !values.has(key))
+    if (missing.length) {
+      logger.trace({ at: this.#at, keys: missing }, 'RemoteStorageLayer getMany')
+      const batches = _.groupBy(missing, (key) => splitChildKey(key)[0] ?? '0x')
+      const results = await Promise.all(
+        Object.entries(batches).map(([prefix, batch]) =>
+          this.#api.getStorageBatch(prefix as HexString, batch, this.#at),
+        ),
+      )
+      const entries = results.flat()
+      for (const [key, value] of entries) values.set(key, value)
+      if (db && entries.length) {
+        const saved = db.saveStorageBatch
+          ? db.saveStorageBatch(entries.map(([key, value]) => ({ blockHash: this.#at, key, value })))
+          : Promise.all(entries.map(([key, value]) => db.saveStorage(this.#at, key, value)))
+        void saved.catch((err) => logger.warn({ err }, 'Failed to cache storage batch'))
+      }
+    }
+
+    return keys.map((key) => values.get(key) ?? undefined)
   }
 
   async findNextKey(prefix: string, startKey: string, _knownBest?: string): Promise<string | undefined> {
@@ -136,103 +128,32 @@ export class RemoteStorageLayer implements StorageLayerProvider {
     if (pageSize > BATCH_SIZE) throw new Error(`pageSize must be less or equal to ${BATCH_SIZE}`)
     logger.trace({ at: this.#at, prefix, pageSize, startKey }, 'RemoteStorageLayer getKeysPaged')
 
-    const isChild = isPrefixedChildKey(prefix as HexString)
-    const minPrefixLen = isChild ? CHILD_PREFIX_LENGTH : PREFIX_LENGTH
-
-    // KeyCache groups by the first `minPrefixLen` chars; it cannot correctly answer queries whose PREFIX is
-    // off that grouping width, so those are proxied directly to upstream (a longer prefix would otherwise match
-    // on the truncated head and return keys that do not start with the requested prefix — smoldot's
-    // `clear_prefix` asserts `key.starts_with(prefix)`).
-    //
-    // `startKey` is a different matter: every CONTINUATION of a scan carries a full-length storage key by
-    // construction, and serving those from the cache is precisely what the cache is for. Bailing out on a long
-    // `startKey` makes each continuation page an upstream round-trip.
-    //
-    // But a long `startKey` is only cache-safe when it belongs to the SAME group as `prefix`. `KeyCache.next()`
-    // derives its range from the first `minPrefixLen` chars of the `startKey` alone and never checks the result
-    // against `prefix`, so a `startKey` from a different `minPrefixLen`-char group would be answered from that
-    // other group's range — returning a key that does not start with `prefix`. `!startKey.startsWith(prefix)`
-    // proxies those cross-group requests to upstream; genuine continuations (`startKey.startsWith(prefix)` by
-    // construction) still hit the cache. (Reported by @xlc on #1055.)
-    if (prefix.length !== minPrefixLen || startKey.length < minPrefixLen || !startKey.startsWith(prefix)) {
+    const cache = isPrefixedChildKey(prefix as HexString) ? this.#defaultChildKeyCache : this.#keyCache
+    // A cached successor is valid only for a cursor in the same prefix group.
+    if (prefix.length !== cache.prefixLength || !startKey.startsWith(prefix)) {
       return this.#api.getKeysPaged(prefix, pageSize, startKey, this.#at)
     }
 
-    const startKeyEqualsPrefix = startKey === prefix
-    let cachedKeys: HexString[] | undefined
-    if (this.#db?.queryPagedKeys && startKeyEqualsPrefix) {
-      const cached = await this.#db.queryPagedKeys(this.#at, prefix as HexString)
-      if (cached) {
-        cachedKeys = cached
-        isChild
-          ? this.#defaultChildKeyCache.feed([startKey, ...cached] as HexString[])
-          : this.#keyCache.feed([startKey, ...cached] as HexString[])
-      }
+    const firstPage = startKey === prefix
+    if (firstPage && this.#db?.queryPagedKeys) {
+      const stored = await this.#db.queryPagedKeys(this.#at, prefix as HexString)
+      if (stored) cache.feed([prefix as HexString, ...stored])
     }
 
-    let batchComplete = false
-    let fetchedNewKeys = false
-    const keysPaged: string[] = []
-    // Seed with cached keys so a cache-hit-then-extend doesn't truncate the persisted set.
-    const allFetchedKeys: HexString[] = cachedKeys ? [...cachedKeys] : []
-    while (keysPaged.length < pageSize) {
-      const nextKey = isChild
-        ? await this.#defaultChildKeyCache.next(startKey as HexString)
-        : await this.#keyCache.next(startKey as HexString)
-      if (nextKey) {
-        keysPaged.push(nextKey)
-        startKey = nextKey
-        continue
-      }
-      // batch fetch was completed
-      if (batchComplete) {
-        break
-      }
+    const keys = cache.getPage(startKey as HexString, pageSize)
+    if (keys.length >= pageSize) return keys
 
-      // fetch a batch of keys
-      const batch = await this.#api.getKeysPaged(prefix, BATCH_SIZE, startKey, this.#at)
-      batchComplete = batch.length < BATCH_SIZE
+    // One upstream batch can fill the rest of any allowed page.
+    const cursor = keys.at(-1) ?? (startKey as HexString)
+    const batch = await this.#api.getKeysPaged(prefix, BATCH_SIZE, cursor, this.#at)
+    if (!batch.length) return keys
 
-      // feed the key cache
-      if (batch.length > 0) {
-        if (isChild) {
-          this.#defaultChildKeyCache.feed([startKey, ...batch] as HexString[])
-        } else {
-          this.#keyCache.feed([startKey, ...batch] as HexString[])
-        }
-      }
-
-      if (batch.length === 0) {
-        // no more keys were found
-        break
-      }
-
-      if (this.#db) {
-        const newBatch: HexString[] = await Promise.all(
-          batch.map((key) => this.#db!.queryStorage(this.#at, key).then((r) => (r ? null : key))),
-        ).then((rs) => rs.filter((k): k is HexString => k !== null))
-
-        if (newBatch.length > 0) {
-          // batch fetch storage values and save to db, they may be used later
-          this.#api.getStorageBatch(prefix as HexString, newBatch, this.#at).then((storage) => {
-            for (const [key, value] of storage) {
-              this.#db?.saveStorage(this.#at, key, value)
-            }
-          })
-        }
-
-        if (startKeyEqualsPrefix) {
-          allFetchedKeys.push(...(batch as HexString[]))
-          fetchedNewKeys = true
-        }
-      }
+    cache.feed([cursor, ...batch])
+    if (this.#db) {
+      void this.getMany(batch, false).catch((err) => logger.warn({ err, prefix }, 'Failed to prefetch storage'))
+      if (firstPage) await this.#db.savePagedKeys?.(this.#at, prefix as HexString, [...keys, ...batch])
     }
-
-    if (this.#db?.savePagedKeys && startKeyEqualsPrefix && fetchedNewKeys) {
-      await this.#db.savePagedKeys(this.#at, prefix as HexString, allFetchedKeys)
-    }
-
-    return keysPaged
+    return keys.concat(batch.slice(0, pageSize - keys.length))
   }
 }
 
@@ -306,7 +227,7 @@ export class StorageLayer implements StorageLayerProvider {
   }
 
   async getMany(keys: string[], cache: boolean): Promise<StorageValue[]> {
-    const result: StorageValue[] = []
+    const result: StorageValue[] = Array(keys.length).fill(undefined)
     const pending: Array<{ key: string; idx: number }> = []
 
     keys.forEach((key, idx) => {
@@ -371,24 +292,13 @@ export class StorageLayer implements StorageLayerProvider {
   }
 
   async findNextKey(prefix: string, startKey: string, knownBest?: string): Promise<string | undefined> {
-    const maybeBest = this.#keys.find((key) => key.startsWith(prefix) && key > startKey)
-    if (!knownBest) {
-      knownBest = maybeBest
-    } else if (maybeBest && maybeBest < knownBest) {
-      knownBest = maybeBest
-    }
-    if (this.#parent && !this.#deletedPrefix.some((dp) => dp === prefix)) {
-      const parentBest = await this.#parent.findNextKey(prefix, startKey, knownBest)
-      if (parentBest) {
-        if (!maybeBest) {
-          return parentBest
-        }
-        if (parentBest < maybeBest) {
-          return parentBest
-        }
-      }
-    }
-    return knownBest
+    const index = startKey >= prefix ? _.sortedLastIndex(this.#keys, startKey) : _.sortedIndex(this.#keys, prefix)
+    const local = this.#keys[index]
+    const best = local?.startsWith(prefix) && (!knownBest || local < knownBest) ? local : knownBest
+    if (!this.#parent || this.#deletedPrefix.some((deleted) => prefix.startsWith(deleted))) return best
+
+    const parent = await this.#parent.findNextKey(prefix, startKey, best)
+    return parent && (!best || parent < best) ? parent : best
   }
 
   async getKeysPaged(prefix: string, pageSize: number, startKey: string): Promise<string[]> {
@@ -400,7 +310,7 @@ export class StorageLayer implements StorageLayerProvider {
 
     const keys: string[] = []
     while (keys.length < pageSize) {
-      const next = await this.findNextKey(prefix, startKey, undefined)
+      const next = await this.findNextKey(prefix, startKey)
       if (!next) break
       startKey = next
       if (this.deleted(next)) continue

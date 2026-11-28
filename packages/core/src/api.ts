@@ -2,11 +2,12 @@ import RpcError from '@polkadot/rpc-provider/coder/error'
 import type { ProviderInterface, ProviderInterfaceCallback } from '@polkadot/rpc-provider/types'
 import type { ExtDef } from '@polkadot/types/extrinsic/signedExtensions/types'
 import type { HexString } from '@polkadot/util/types'
-import _ from 'lodash'
 
 import type { Database } from './database.js'
 import type { ChainProperties, Header, SignedBlock } from './index.js'
 import { prefixedChildKey, splitChildKey, stripChildPrefix } from './utils/index.js'
+
+type StoragePair = [HexString, HexString | null]
 
 const CACHEABLE_METHODS = new Set([
   'system_chain',
@@ -176,37 +177,28 @@ export class Api {
     return this.send<HexString[]>('state_getKeysPaged', params, !!hash)
   }
 
-  async getStorageBatch(prefix: HexString, keys: HexString[], hash?: HexString) {
-    // On response limit error, retry with a smaller batch size
-    const retryOnError = async (ex: unknown) => {
-      if (ex instanceof RpcError && (ex.code === -32008 || ex.message === 'Response is too big')) {
-        // Can't split beyond key size = 2
-        if (keys.length < 2) throw ex
-
-        const mid = Math.floor(keys.length / 2)
-        const batches = [keys.slice(0, mid), keys.slice(mid)]
-        const results = await Promise.all(batches.map((batch) => this.getStorageBatch(prefix, batch, hash)))
-        return results.flat()
+  async getStorageBatch(prefix: HexString, keys: HexString[], hash?: HexString): Promise<StoragePair[]> {
+    try {
+      const [child] = splitChildKey(prefix)
+      if (child) {
+        const params: unknown[] = [child, keys.map(stripChildPrefix)]
+        if (hash) params.push(hash)
+        const values = await this.#provider.send<(HexString | null)[]>('childstate_getStorageEntries', params, !!hash)
+        return keys.map((key, i) => [key, values[i] ?? null])
       }
-      throw ex
-    }
 
-    const [child] = splitChildKey(prefix)
-    if (child) {
-      // child storage key, use childstate_getStorageEntries
-      // strip child prefix from keys
-      const params: any[] = [child, keys.map((key) => stripChildPrefix(key))]
-      if (hash) params.push(hash)
-      return this.#provider
-        .send<HexString[]>('childstate_getStorageEntries', params, !!hash)
-        .then((values) => _.zip(keys, values) as [HexString, HexString | null][])
-        .catch(retryOnError)
+      const params = hash ? [keys, hash] : [keys]
+      const result = await this.#provider.send<{ changes: StoragePair[] }[]>('state_queryStorageAt', params, !!hash)
+      return result[0]?.changes ?? []
+    } catch (err) {
+      const tooLarge = err instanceof RpcError && (err.code === -32008 || err.message === 'Response is too big')
+      if (!tooLarge || keys.length < 2) throw err
+
+      const mid = Math.floor(keys.length / 2)
+      const batches = [keys.slice(0, mid), keys.slice(mid)]
+      const results = await Promise.all(batches.map((batch) => this.getStorageBatch(prefix, batch, hash)))
+      return results.flat()
     }
-    const params = hash ? [keys, hash] : [keys]
-    return this.#provider
-      .send<{ changes: [HexString, HexString | null][] }[]>('state_queryStorageAt', params, !!hash)
-      .then((result) => result[0]?.changes ?? [])
-      .catch(retryOnError)
   }
 
   /** Upstream `state_getReadProof`. Throws if upstream doesn't expose it. */

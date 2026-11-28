@@ -2,8 +2,10 @@ import type { Header as CodecHeader } from '@polkadot/types/interfaces'
 import { hexToNumber, isHex } from '@polkadot/util'
 import type { HexString } from '@polkadot/util/types'
 
+import type { Block } from '../../blockchain/block.js'
+import { randomId } from '../../blockchain/head-state.js'
 import type { Header } from '../../index.js'
-import { type Handler, ResponseError } from '../shared.js'
+import { type Handler, logger, ResponseError } from '../shared.js'
 
 const processHeader = ({ parentHash, number, stateRoot, extrinsicsRoot, digest }: CodecHeader) => {
   return {
@@ -80,35 +82,24 @@ export const chain_getFinalizedHead: Handler<void, HexString> = async (context) 
   return context.chain.head.hash
 }
 
-export const chain_subscribeNewHead: Handler<void, string> = async (context, _params, { subscribe }) => {
-  let update = () => {}
-
-  const id = context.chain.headState.subscribeHead(() => update())
-  const callback = subscribe('chain_newHead', id, () => context.chain.headState.unsubscribeHead(id))
-
-  update = async () => {
-    callback(processHeader(await context.chain.head.header))
+function subscribeHead(event: string): Handler<void, string> {
+  return async ({ chain }, _params, { subscribe }) => {
+    const id = randomId()
+    const notify = subscribe(event, id, () => {
+      clearTimeout(initialUpdate)
+      chain.headState.unsubscribeHead(id)
+    })
+    const update = async (head: Block) => notify(processHeader(await head.header))
+    chain.headState.subscribeHead(update, id)
+    const initialUpdate = setTimeout(() => {
+      void update(chain.head).catch((err) => logger.error({ err, event }, 'Initial head notification failed'))
+    }, 50)
+    return id
   }
-
-  setTimeout(update, 50)
-
-  return id
 }
 
-export const chain_subscribeFinalizedHeads: Handler<void, string> = async (context, _params, { subscribe }) => {
-  let update = () => {}
-
-  const id = context.chain.headState.subscribeHead(() => update())
-  const callback = subscribe('chain_finalizedHead', id, () => context.chain.headState.unsubscribeHead(id))
-
-  update = async () => {
-    callback(processHeader(await context.chain.head.header))
-  }
-
-  setTimeout(update, 50)
-
-  return id
-}
+export const chain_subscribeNewHead = subscribeHead('chain_newHead')
+export const chain_subscribeFinalizedHeads = subscribeHead('chain_finalizedHead')
 
 export const chain_unsubscribeNewHead: Handler<[string], void> = async (_context, [subid], { unsubscribe }) => {
   unsubscribe(subid)

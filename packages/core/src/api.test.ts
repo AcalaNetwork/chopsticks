@@ -1,5 +1,7 @@
 import { WsProvider } from '@polkadot/rpc-provider'
-import { expect, test } from 'vitest'
+import RpcError from '@polkadot/rpc-provider/coder/error'
+import type { ProviderInterface } from '@polkadot/rpc-provider/types'
+import { expect, test, vi } from 'vitest'
 import { Api } from './api.js'
 
 test('handle invalid block hash', async () => {
@@ -17,4 +19,22 @@ test('handle invalid block hash', async () => {
   ).rejects.toThrow('Header was not found')
 
   await api.disconnect()
+})
+
+test('splits oversized storage batches and propagates a single-key failure', async () => {
+  const limit = new RpcError('Response is too big', -32008)
+  const send = vi
+    .fn()
+    .mockRejectedValueOnce(limit)
+    .mockResolvedValueOnce([{ changes: [['0xaa', '0x01']] }])
+    .mockResolvedValueOnce([{ changes: [['0xbb', null]] }])
+    .mockRejectedValueOnce(limit)
+  const api = new Api({ send } as unknown as ProviderInterface)
+
+  await expect(api.getStorageBatch('0x', ['0xaa', '0xbb'])).resolves.toEqual([
+    ['0xaa', '0x01'],
+    ['0xbb', null],
+  ])
+  expect(send.mock.calls.map(([, params]) => params)).toEqual([[['0xaa', '0xbb']], [['0xaa']], [['0xbb']]])
+  await expect(api.getStorageBatch('0x', ['0xaa'])).rejects.toBe(limit)
 })

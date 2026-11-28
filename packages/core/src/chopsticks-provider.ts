@@ -9,12 +9,8 @@ import { EventEmitter } from 'eventemitter3'
 import type { Blockchain } from './blockchain/index.js'
 import type { Database } from './database.js'
 import { defaultLogger } from './logger.js'
-import { allHandlers, type Handlers } from './rpc/index.js'
+import { allHandlers, type SubscriptionManager } from './rpc/index.js'
 import { setup } from './setup.js'
-
-const providerHandlers: Handlers = {
-  ...allHandlers,
-}
 
 const logger = defaultLogger.child({ name: '[Chopsticks provider]' })
 
@@ -24,10 +20,7 @@ interface SubscriptionHandler {
 }
 
 interface Subscription extends SubscriptionHandler {
-  method: string
-  params?: unknown[]
   onCancel?: () => void
-  result?: unknown
 }
 
 /**
@@ -40,11 +33,7 @@ export class ChopsticksProvider implements ProviderInterface {
   #subscriptions: Record<string, Subscription> = {}
 
   constructor(public readonly chain: Blockchain) {
-    this.#isReadyPromise = new Promise((resolve, reject): void => {
-      this.#eventemitter.once('connected', resolve)
-      this.#eventemitter.once('error', reject)
-      this.connect()
-    })
+    this.#isReadyPromise = this.connect()
   }
 
   static fromEndpoint = async (endpoint: string, block?: number | string | null, db?: Database) => {
@@ -131,36 +120,27 @@ export class ChopsticksProvider implements ProviderInterface {
     _isCacheable?: boolean,
     subscription?: SubscriptionHandler,
   ): Promise<T> => {
+    logger.debug({ method, params }, 'send')
+    const handler = allHandlers[method]
+    if (!handler) throw new Error(`Unable to find rpc handler=${method}`)
+    if (!subscription) return handler({ chain: this.chain }, params, this.subscriptionManager)
+
+    let registeredId: string | undefined
+    const manager: SubscriptionManager = {
+      ...this.subscriptionManager,
+      subscribe: (event, id, onCancel) => {
+        this.#subscriptions[id] = { ...subscription }
+        registeredId = id
+        return this.subscriptionManager.subscribe(event, id, onCancel)
+      },
+    }
     try {
-      logger.debug({ method, params }, 'send')
-
-      const rpcHandler = providerHandlers[method]
-      if (!rpcHandler) {
-        logger.error(`Unable to find rpc handler=${method}`)
-        throw new Error(`Unable to find rpc handler=${method}`)
-      }
-
-      if (subscription) {
-        logger.debug({ method, params }, 'subscribe')
-        const subid = await rpcHandler({ chain: this.chain }, params, this.subscriptionManager)
-        if (!subid) {
-          throw new Error(`Unable to subscribe=${method}`)
-        }
-
-        this.#subscriptions[subid] = {
-          callback: subscription.callback,
-          method,
-          params,
-          type: subscription.type,
-        }
-
-        return subid
-      }
-      logger.debug({ method, params }, 'call')
-      return rpcHandler({ chain: this.chain }, params, this.subscriptionManager)
-    } catch (e) {
-      logger.error({ err: e }, 'send error')
-      throw e
+      const id = await handler({ chain: this.chain }, params, manager)
+      if (!id) throw new Error(`Unable to subscribe=${method}`)
+      return id
+    } catch (err) {
+      if (registeredId) manager.unsubscribe(registeredId)
+      throw err
     }
   }
 
@@ -180,7 +160,8 @@ export class ChopsticksProvider implements ProviderInterface {
     }
 
     try {
-      return this.send<boolean>(method, [id])
+      await this.send(method, [id])
+      return !this.#subscriptions[id]
     } catch {
       return false
     }

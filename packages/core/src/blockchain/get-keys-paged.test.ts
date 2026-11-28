@@ -1,6 +1,8 @@
+import type { ProviderInterface } from '@polkadot/rpc-provider/types'
 import type { HexString } from '@polkadot/util/types'
 import { describe, expect, it, vi } from 'vitest'
 import { Api } from '../api.js'
+import type { Database } from '../database.js'
 import { RemoteStorageLayer, StorageLayer, type StorageValue, StorageValueKind } from './storage-layer.js'
 
 describe('getKeysPaged', () => {
@@ -21,36 +23,27 @@ describe('getKeysPaged', () => {
     '0x94533e05c34400caee0d8976774f0dd064443ba500633e46053c7a0a68b8ef3392a72b59fc8b67b702000001a12dfa1fa4ab9a0000',
   ]
 
-  Api.prototype.getKeysPaged = vi.fn(async (prefix, pageSize, startKey) => {
-    const withPrefix = remoteKeys.filter((k) => k.startsWith(prefix) && k > startKey)
-    const result = withPrefix.slice(0, pageSize)
-    return result as HexString[]
-  })
-  Api.prototype.getStorage = vi.fn(async (_key, _at) => {
-    return '0x1' as any
-  })
-  Api.prototype.getStorageBatch = vi.fn(async (_prefix, keys, _at) => keys.map(() => '0x1'))
-  const mockApi = new Api(undefined!)
-
-  const remoteLayer = new RemoteStorageLayer(mockApi, hash, undefined)
+  const api = {
+    getKeysPaged: async (prefix: string, size: number, start: string) =>
+      remoteKeys.filter((key) => key.startsWith(prefix) && key > start).slice(0, size),
+  }
+  const remoteLayer = new RemoteStorageLayer(api as Api, hash, undefined)
   const storageLayer = new StorageLayer(remoteLayer)
 
-  it('mocked api works', async () => {
+  it('pages an overlay with only inherited keys', async () => {
     expect(
-      await mockApi.getKeysPaged(
+      await storageLayer.getKeysPaged(
         '0x1111111111111111111111111111111111111111111111111111111111111111',
         1,
         '0x1111111111111111111111111111111111111111111111111111111111111111',
-        hash,
       ),
     ).toEqual(['0x1111111111111111111111111111111111111111111111111111111111111111_01'])
 
     expect(
-      await mockApi.getKeysPaged(
+      await storageLayer.getKeysPaged(
         '0x2222222222222222222222222222222222222222222222222222222222222222',
         4,
         '0x2222222222222222222222222222222222222222222222222222222222222222',
-        hash,
       ),
     ).toEqual([
       '0x2222222222222222222222222222222222222222222222222222222222222222_21',
@@ -59,11 +52,10 @@ describe('getKeysPaged', () => {
     ])
 
     expect(
-      await mockApi.getKeysPaged(
+      await storageLayer.getKeysPaged(
         '0x1111111111111111111111111111111111111111111111111111111111111111',
         10,
         '0x1111111111111111111111111111111111111111111111111111111111111111_02',
-        hash,
       ),
     ).toEqual([
       '0x1111111111111111111111111111111111111111111111111111111111111111_03',
@@ -72,11 +64,10 @@ describe('getKeysPaged', () => {
     ])
 
     expect(
-      await mockApi.getKeysPaged(
+      await storageLayer.getKeysPaged(
         '0x1111111111111111111111111111111111111111111111111111111111111111',
         2,
         '0x1111111111111111111111111111111111111111111111111111111111111111_04',
-        hash,
       ),
     ).toEqual([
       '0x1111111111111111111111111111111111111111111111111111111111111111_06',
@@ -84,11 +75,10 @@ describe('getKeysPaged', () => {
     ])
 
     expect(
-      await mockApi.getKeysPaged(
+      await storageLayer.getKeysPaged(
         '0x1111111111111111111111111111111111111111111111111111111111111111',
         2,
         '0x1111111111111111111111111111111111111111111111111111111111111111_07',
-        hash,
       ),
     ).toEqual([])
   })
@@ -124,30 +114,6 @@ describe('getKeysPaged', () => {
         '0x1111111111111111111111111111111111111111111111111111111111111111_03',
       ),
     ).toEqual([
-      '0x1111111111111111111111111111111111111111111111111111111111111111_06',
-      '0x1111111111111111111111111111111111111111111111111111111111111111_07',
-    ])
-  })
-
-  it('storage layer works', async () => {
-    expect(
-      await mockApi.getKeysPaged(
-        '0x1111111111111111111111111111111111111111111111111111111111111111',
-        1,
-        '0x1111111111111111111111111111111111111111111111111111111111111111',
-        hash,
-      ),
-    ).toEqual(['0x1111111111111111111111111111111111111111111111111111111111111111_01'])
-
-    expect(
-      await mockApi.getKeysPaged(
-        '0x1111111111111111111111111111111111111111111111111111111111111111',
-        10,
-        '0x1111111111111111111111111111111111111111111111111111111111111111_02',
-        hash,
-      ),
-    ).toEqual([
-      '0x1111111111111111111111111111111111111111111111111111111111111111_03',
       '0x1111111111111111111111111111111111111111111111111111111111111111_06',
       '0x1111111111111111111111111111111111111111111111111111111111111111_07',
     ])
@@ -315,6 +281,13 @@ describe('getKeysPaged', () => {
       '0x94533e05c34400caee0d8976774f0dd064443ba500633e46053c7a0a68b8ef3392a72b59fc8b67b702000001a12dfa1fa4ab9a0000',
       '0x94533e05c34400caee0d8976774f0dd064443ba500633e46053c7a0a68b8ef3392a72b59fc8b67b7020000e8d2a526a4a22d1e0300000000',
     ])
+  })
+
+  it('keeps the earliest candidate across an empty overlay and a remote parent', async () => {
+    const layer = new StorageLayer(new StorageLayer(remoteLayer))
+    const prefix = '0x1111111111111111111111111111111111111111111111111111111111111111'
+    const knownBest = `${prefix}_00`
+    expect(await layer.findNextKey(prefix, prefix, knownBest)).toBe(knownBest)
   })
 
   it('firstKey is checked properly', async () => {
@@ -547,17 +520,7 @@ describe('getKeysPaged', () => {
       layers.push(layer)
     }
 
-    const allKeys = pages
-      .flat()
-      .reduce((acc, x) => {
-        if (acc.includes(x)) {
-          return acc
-        }
-        acc.push(x)
-        return acc
-      }, [] as number[])
-      .sort((a, b) => a - b)
-      .map(makeKey)
+    const allKeys = [...new Set(pages.flat())].sort((a, b) => a - b).map(makeKey)
 
     const oddKeys = await layers[layers.length - 1].getKeysPaged(oddPrefix, 100, oddPrefix)
     expect(oddKeys, 'oddKeys').toEqual(allKeys.filter((x) => x.startsWith(oddPrefix)))
@@ -567,125 +530,106 @@ describe('getKeysPaged', () => {
   })
 })
 
-describe('RemoteStorageLayer KeyCache', () => {
-  const hash = '0x1111111111111111111111111111111111111111111111111111111111111111'
-  // A prefix exactly PREFIX_LENGTH (66) chars wide — the width the KeyCache groups on.
-  const prefix = '0x2222222222222222222222222222222222222222222222222222222222222222'
-  // Two "accounts" under it, i.e. off-grid prefixes: longer than the grouping width, as a double-map's
-  // partial key (or smoldot's clear_prefix) produces.
-  const accountA = `${prefix}aaaa`
-  const accountB = `${prefix}bbbb`
-  const keys = [`${accountA}01`, `${accountA}02`, `${accountB}01`, `${accountB}02`]
-
-  const makeLayer = () => {
-    const getKeysPaged = vi.fn(async (p: string, pageSize: number, startKey: string) =>
-      keys.filter((k) => k.startsWith(p) && k > startKey).slice(0, pageSize),
-    )
-    const api = { getKeysPaged } as unknown as Api
-    return { layer: new RemoteStorageLayer(api, hash, undefined), getKeysPaged }
-  }
-
-  it('serves scan continuations from the KeyCache instead of the remote', async () => {
-    const { layer, getKeysPaged } = makeLayer()
-
-    // First page: startKey === prefix. This is the call that populates the cache.
-    expect(await layer.getKeysPaged(prefix, 1, prefix)).toEqual([keys[0]])
-    const afterFirstPage = getKeysPaged.mock.calls.length
-
-    // Continuations. Their startKey is a full-length key by construction, and the KeyCache already covers
-    // this range — so they must NOT cost an upstream round-trip.
-    expect(await layer.getKeysPaged(prefix, 1, keys[0])).toEqual([keys[1]])
-    expect(await layer.getKeysPaged(prefix, 1, keys[1])).toEqual([keys[2]])
-    expect(await layer.getKeysPaged(prefix, 1, keys[2])).toEqual([keys[3]])
-
-    expect(getKeysPaged.mock.calls.length).toBe(afterFirstPage)
+describe('storage batch reads', () => {
+  it('keeps a result slot for every key in a parentless overlay', async () => {
+    const layer = new StorageLayer()
+    layer.set('0xaa', '0x01')
+    expect(await layer.getMany(['0xff', '0xaa', '0xee'], true)).toStrictEqual([undefined, '0x01', undefined])
   })
 
-  it('never answers an off-grid prefix from the KeyCache', async () => {
-    const { layer } = makeLayer()
-
-    // Warm the 66-char group with a contiguous run spanning both accounts.
-    await layer.getKeysPaged(prefix, 10, prefix)
-
-    // `accountA` is longer than the grouping width. Its last key is `${accountA}02`, so the correct answer
-    // here is []. A cache that grouped only on the truncated 66-char head would hand back `${accountB}01`,
-    // which does not start with the requested prefix.
-    const got = await layer.getKeysPaged(accountA, 5, `${accountA}02`)
-    expect(got).toEqual([])
-    for (const key of got) expect(key.startsWith(accountA)).toBe(true)
-  })
-})
-
-// @xlc's (maintainer, #1055) reported correctness hole: an on-grid PREFIX (exactly minPrefixLen=66)
-// combined with a startKey drawn from a DIFFERENT 66-char group. The pre-fix guard passed both of these
-// (prefix.length === 66, startKey.length >= 66), so the request reached the cache — and KeyCache.next()
-// picks its range from the first 66 chars of the *startKey*, ignoring the method's prefix, so it returned a
-// key belonging to the other group instead of []. (The `off-grid prefix` test above never covered this: it
-// uses a prefix LONGER than 66, which the guard already proxies.)
-describe('RemoteStorageLayer KeyCache — cross-prefix startKey (#1055)', () => {
-  const hash = '0x1111111111111111111111111111111111111111111111111111111111111111'
-  // Two DIFFERENT exactly-66-char (on-grid) prefixes.
-  const prefixA = '0x1111111111111111111111111111111111111111111111111111111111111111'
-  const prefixB = '0x2222222222222222222222222222222222222222222222222222222222222222'
-  const keys = [`${prefixA}01`, `${prefixA}02`, `${prefixB}01`, `${prefixB}02`]
-
-  const makeLayer = () => {
-    const getKeysPaged = vi.fn(async (p: string, pageSize: number, startKey: string) =>
-      keys.filter((k) => k.startsWith(p) && k > startKey).slice(0, pageSize),
+  it('groups child reads, reuses cached misses and returns values in request order', async () => {
+    const hash = '0x11'
+    const child = `0x3a6368696c645f73746f726167653a64656661756c743a${'ab'.repeat(32)}`
+    const childKey = `${child}05`
+    const send = vi.fn(async (method: string) =>
+      method === 'childstate_getStorageEntries'
+        ? ['0x03']
+        : [
+            {
+              block: hash,
+              changes: [
+                ['0xbb', '0x02'],
+                ['0xaa', '0x01'],
+              ],
+            },
+          ],
     )
-    const api = { getKeysPaged } as unknown as Api
-    return { layer: new RemoteStorageLayer(api, hash, undefined), getKeysPaged }
-  }
-
-  it('does not answer prefixA from a startKey that belongs to prefixB', async () => {
-    const { layer } = makeLayer()
-
-    // Warm prefixB's group.
-    await layer.getKeysPaged(prefixB, 10, prefixB)
-
-    // Ask for prefixA, but hand it a startKey from prefixB's group. No key starting with prefixA is
-    // greater than `${prefixB}01`, so the only correct answer is []. The buggy cache returns `${prefixB}02`.
-    const got = await layer.getKeysPaged(prefixA, 10, `${prefixB}01`)
-    expect(got).toEqual([])
-    for (const key of got) expect(key.startsWith(prefixA)).toBe(true)
-  })
-})
-
-// Quantifies the 1.4.0 regression this PR reverses: a single storage-map scan walked one page at a time
-// must cost a small CONSTANT of upstream round-trips (the map is fetched into the KeyCache in one batch and
-// every continuation is served from cache), NOT ~one round-trip per key.
-describe('RemoteStorageLayer KeyCache — continuation upstream call count (#1055)', () => {
-  const hash = '0x1111111111111111111111111111111111111111111111111111111111111111'
-  const prefix = '0x3333333333333333333333333333333333333333333333333333333333333333'
-  const K = 50
-  const keys = Array.from({ length: K }, (_, i) => `${prefix}${i.toString(16).padStart(4, '0')}`)
-
-  const makeLayer = () => {
-    const getKeysPaged = vi.fn(async (p: string, pageSize: number, startKey: string) =>
-      keys.filter((k) => k.startsWith(p) && k > startKey).slice(0, pageSize),
-    )
-    const api = { getKeysPaged } as unknown as Api
-    return { layer: new RemoteStorageLayer(api, hash, undefined), getKeysPaged }
-  }
-
-  it(`scans ${K} keys page-by-page (pageSize 1) with a constant number of upstream calls, not ~${K}`, async () => {
-    const { layer, getKeysPaged } = makeLayer()
-
-    // Walk the whole map one key at a time, exactly as findNextKey does.
-    const scanned: string[] = []
-    let startKey = prefix
-    for (;;) {
-      const page = await layer.getKeysPaged(prefix, 1, startKey)
-      if (page.length === 0) break
-      scanned.push(page[0]!)
-      startKey = page[0]!
+    const api = new Api({ send } as unknown as ProviderInterface)
+    const saveStorageBatch = vi.fn(async () => {})
+    const db = {
+      queryStorage: async (blockHash: string, key: string) => (key === '0xcc' ? { blockHash, key, value: null } : null),
+      saveStorageBatch,
     }
+    const layer = new RemoteStorageLayer(api, hash, db as unknown as Database)
 
-    // Correctness: we saw every key, in order.
-    expect(scanned).toEqual(keys)
+    expect(await layer.getMany(['0xaa', childKey, '0xcc', '0xbb', '0xaa'], true)).toEqual([
+      '0x01',
+      '0x03',
+      undefined,
+      '0x02',
+      '0x01',
+    ])
+    expect(send.mock.calls).toEqual([
+      ['state_queryStorageAt', [['0xaa', '0xbb'], hash], true],
+      ['childstate_getStorageEntries', [child, ['0x05'], hash], true],
+    ])
+    expect(saveStorageBatch).toHaveBeenCalledWith([
+      { blockHash: hash, key: '0xbb', value: '0x02' },
+      { blockHash: hash, key: '0xaa', value: '0x01' },
+      { blockHash: hash, key: childKey, value: '0x03' },
+    ])
+  })
+})
 
-    // Perf: the K continuations add zero upstream calls; the whole scan costs a small constant independent of
-    // K. The 1.4.0/1.5.0 regression bypasses the cache on every continuation, costing ~K instead.
-    expect(getKeysPaged.mock.calls.length).toBeLessThan(K)
+describe('remote storage paging', () => {
+  const hash = '0x1111111111111111111111111111111111111111111111111111111111111111'
+  const prefix = '0x2222222222222222222222222222222222222222222222222222222222222222'
+  const keys: HexString[] = [`${prefix}aa01`, `${prefix}aa02`, `${prefix}bb01`, `${prefix}bb02`]
+
+  function makeLayer(remoteKeys = keys, persisted?: HexString[]) {
+    const getKeysPaged = vi.fn(async (prefix: string, size: number, start: string) =>
+      remoteKeys.filter((key) => key.startsWith(prefix) && key > start).slice(0, size),
+    )
+    const savePagedKeys = vi.fn()
+    const db = persisted && {
+      queryPagedKeys: async () => persisted,
+      savePagedKeys,
+      queryStorage: async (blockHash: HexString, key: HexString) => ({ blockHash, key, value: '0x01' }),
+    }
+    const layer = new RemoteStorageLayer({ getKeysPaged } as unknown as Api, hash, db as Database | undefined)
+    return { layer, getKeysPaged, savePagedKeys }
+  }
+
+  it('fetches the first key after loading an empty persisted page', async () => {
+    const { layer, savePagedKeys } = makeLayer(keys, [])
+    expect(await layer.getKeysPaged(prefix, 1, prefix)).toEqual([keys[0]])
+    expect(savePagedKeys).toHaveBeenCalledWith(hash, prefix, keys)
+  })
+
+  it('persists the entire first page when extending disk and memory hits', async () => {
+    const { layer, getKeysPaged, savePagedKeys } = makeLayer(keys, [keys[0]])
+    getKeysPaged.mockResolvedValueOnce([keys[1]])
+    expect(await layer.getKeysPaged(prefix, 1, keys[0])).toEqual([keys[1]])
+    expect(await layer.getKeysPaged(prefix, 3, prefix)).toEqual(keys.slice(0, 3))
+    expect(savePagedKeys).toHaveBeenCalledWith(hash, prefix, keys)
+  })
+
+  it('serves single-key continuations across an upstream batch boundary', async () => {
+    const entries = Array.from({ length: 1010 }, (_, i): HexString => `${prefix}${i.toString(16).padStart(4, '0')}`)
+    const { layer, getKeysPaged } = makeLayer(entries)
+    let cursor: HexString = prefix
+    for (const key of entries) {
+      expect(await layer.getKeysPaged(prefix, 1, cursor)).toEqual([key])
+      cursor = key
+    }
+    expect(getKeysPaged).toHaveBeenCalledTimes(2)
+    expect(await layer.getKeysPaged(prefix, 1, cursor)).toEqual([])
+  })
+
+  it('respects narrower prefixes and cursors from a different group (#1055)', async () => {
+    const { layer } = makeLayer()
+    await layer.getKeysPaged(prefix, 1, prefix)
+    expect(await layer.getKeysPaged(`${prefix}aa`, 5, keys[1])).toEqual([])
+    expect(await layer.getKeysPaged(hash, 5, keys[0])).toEqual([])
   })
 })

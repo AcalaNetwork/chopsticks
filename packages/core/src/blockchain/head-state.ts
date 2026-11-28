@@ -18,8 +18,7 @@ export class HeadState {
     this.#head = head
   }
 
-  subscribeHead(cb: (block: Block) => void) {
-    const id = randomId()
+  subscribeHead(cb: (block: Block) => void, id = randomId()) {
     this.#headListeners[id] = cb
     return id
   }
