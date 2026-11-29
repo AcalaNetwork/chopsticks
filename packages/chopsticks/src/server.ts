@@ -1,4 +1,6 @@
+import { once } from 'node:events'
 import http from 'node:http'
+import { text } from 'node:stream/consumers'
 import { ResponseError, type SubscriptionManager } from '@acala-network/chopsticks-core'
 import { type AddressInfo, WebSocket, WebSocketServer } from 'ws'
 import { z } from 'zod'
@@ -15,7 +17,7 @@ const singleRequest = z.object({
   params: z.array(z.any()).default([]),
 })
 
-const batchRequest = z.array(singleRequest)
+const batchRequest = z.array(singleRequest).min(1)
 
 const requestSchema = z.union([singleRequest, batchRequest])
 
@@ -32,56 +34,56 @@ const parseRequest = (request: string) => {
   }
 }
 
-const readBody = (request: http.IncomingMessage) =>
-  new Promise<string>((resolve) => {
-    const bodyParts: any[] = []
-    request
-      .on('data', (chunk) => {
-        bodyParts.push(chunk)
-      })
-      .on('end', () => {
-        resolve(Buffer.concat(bodyParts).toString())
-      })
-  })
+type RpcRequest = z.infer<typeof singleRequest>
 
-const respond = (res: http.ServerResponse, data?: any) => {
+async function dispatch<T>(request: RpcRequest | RpcRequest[], handle: (request: RpcRequest) => Promise<T>) {
+  const run = async (req: RpcRequest) => {
+    const response = await handle(req)
+    return req.id === undefined ? undefined : response
+  }
+  if (!Array.isArray(request)) return run(request)
+
+  const responses = (await Promise.all(request.map(run))).filter((response) => response !== undefined)
+  return responses.length ? responses : undefined
+}
+
+const respond = (res: http.ServerResponse, data?: string) => {
   res.writeHead(200, {
     'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Methods': 'POST',
     'Access-Control-Allow-Headers': '*',
     'Content-Type': 'application/json',
   })
-  if (data) {
-    res.write(data)
-  }
-  res.end()
+  res.end(data)
 }
 
-const portInUse = async (port: number, host?: string) => {
-  const server = http.createServer()
-  const inUse = await new Promise<boolean>((resolve) => {
-    server.once('error', (e: any) => {
-      if (e.code === 'EADDRINUSE') {
-        resolve(true)
-      } else {
-        resolve(false)
-      }
-    })
-    server.once('listening', () => {
-      server.close()
-      resolve(false)
-    })
-    server.listen(port, host)
-  })
-  server.removeAllListeners()
-  server.unref()
-  await new Promise((r) => setTimeout(r, 50))
-  return inUse
+async function listen(server: http.Server, port: number, host?: string) {
+  for (let i = 0; i < 10; i++) {
+    const candidate = port ? port + i : 0
+    wsLogger.debug({ port: candidate }, 'Try starting on port')
+    try {
+      await once(server.listen(candidate, host), 'listening')
+      return server.address() as AddressInfo
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EADDRINUSE') throw error
+    }
+  }
+  throw new Error(`Failed to create WebsocketServer at port ${port}`)
 }
 
 export const createServer = async (handler: Handler, port: number, host?: string) => {
-  let wss: WebSocketServer | undefined
-  let addressInfo: AddressInfo | undefined
+  let closing: Promise<void> | undefined
+  const inFlight = new Set<Promise<unknown>>()
+  const runHandler = async (request: RpcRequest, manager: SubscriptionManager) => {
+    if (closing) throw new Error('RPC server is closing')
+    const pending = handler(request, manager)
+    inFlight.add(pending)
+    try {
+      return await pending
+    } finally {
+      inFlight.delete(pending)
+    }
+  }
 
   const emptySubscriptionManager = {
     subscribe: () => {
@@ -92,10 +94,10 @@ export const createServer = async (handler: Handler, port: number, host?: string
     },
   }
 
-  const safeHandleRequest = async (request: z.infer<typeof singleRequest>) => {
+  const safeHandleRequest = async (request: RpcRequest) => {
     try {
-      const result = await handler(request, emptySubscriptionManager)
-      return request.id === undefined ? undefined : { id: request.id, jsonrpc: '2.0', result }
+      const result = await runHandler(request, emptySubscriptionManager)
+      return { id: request.id, jsonrpc: '2.0', result }
     } catch (err: any) {
       return {
         jsonrpc: '2.0',
@@ -116,8 +118,8 @@ export const createServer = async (handler: Handler, port: number, host?: string
       if (req.method !== 'POST') {
         throw new Error('Only POST method is supported')
       }
-      const body = await readBody(req)
-      const parsed = await requestSchema.safeParseAsync(parseRequest(body))
+      const body = await text(req)
+      const parsed = requestSchema.safeParse(parseRequest(body))
 
       if (!parsed.success) {
         httpLogger.error('Invalid request: %s', body)
@@ -126,17 +128,8 @@ export const createServer = async (handler: Handler, port: number, host?: string
 
       httpLogger.trace({ req: parsed.data }, 'Received request')
 
-      let response: any
-      if (Array.isArray(parsed.data)) {
-        response = await Promise.all(parsed.data.map(safeHandleRequest))
-        response = response.filter((r) => r !== undefined)
-      } else {
-        response = await safeHandleRequest(parsed.data)
-      }
-
-      if (response !== undefined) {
-        respond(res, JSON.stringify(response))
-      }
+      const response = await dispatch(parsed.data, safeHandleRequest)
+      respond(res, JSON.stringify(response))
     } catch (err: any) {
       respond(
         res,
@@ -151,31 +144,8 @@ export const createServer = async (handler: Handler, port: number, host?: string
     }
   })
 
-  for (let i = 0; i < 10; i++) {
-    if (port && (await portInUse(port + i, host))) {
-      continue
-    }
-    const preferPort = port ? port + i : undefined
-    wsLogger.debug({ port: preferPort }, 'Try starting on port')
-    await new Promise<void>((resolve, reject) => {
-      const onError = (e: Error) => {
-        server.close()
-        reject(e)
-      }
-      server.once('error', onError)
-      server.listen(preferPort, host, () => {
-        wss = new WebSocketServer({ server, maxPayload: 1024 * 1024 * 100 })
-        addressInfo = server.address() as AddressInfo
-        server.removeListener('error', onError)
-        resolve()
-      })
-    })
-    break
-  }
-
-  if (!wss || !addressInfo) {
-    throw new Error(`Failed to create WebsocketServer at port ${port}`)
-  }
+  const addressInfo = await listen(server, port, host)
+  const wss = new WebSocketServer({ server, maxPayload: 1024 * 1024 * 100 })
 
   wss.on('connection', (ws) => {
     wsLogger.debug('New connection')
@@ -189,6 +159,10 @@ export const createServer = async (handler: Handler, port: number, host?: string
     const subscriptions: Record<string, (subid: string) => void> = {}
     const subscriptionManager = {
       subscribe: (method: string, subid: string, onCancel: () => void = () => {}) => {
+        if (ws.readyState !== WebSocket.OPEN) {
+          onCancel()
+          throw new Error('Connection closed')
+        }
         subscriptions[subid] = onCancel
         return (data: object) => {
           if (subscriptions[subid]) {
@@ -212,7 +186,7 @@ export const createServer = async (handler: Handler, port: number, host?: string
       },
     }
 
-    const processRequest = async (req: z.infer<typeof singleRequest>) => {
+    const processRequest = async (req: RpcRequest) => {
       wsLogger.trace(
         {
           id: req.id,
@@ -222,7 +196,7 @@ export const createServer = async (handler: Handler, port: number, host?: string
       )
 
       try {
-        const resp = await handler(req, subscriptionManager)
+        const resp = await runHandler(req, subscriptionManager)
         wsLogger.trace(
           {
             id: req.id,
@@ -246,23 +220,17 @@ export const createServer = async (handler: Handler, port: number, host?: string
       }
     }
 
-    ws.on('close', () => {
+    ws.once('close', () => {
       wsLogger.debug('Connection closed')
-      for (const [subid, onCancel] of Object.entries(subscriptions)) {
-        onCancel(subid)
-      }
-      ws.removeAllListeners()
+      for (const id of Object.keys(subscriptions)) subscriptionManager.unsubscribe(id)
     })
-    ws.on('error', () => {
-      wsLogger.debug('Connection error')
-      for (const [subid, onCancel] of Object.entries(subscriptions)) {
-        onCancel(subid)
-      }
-      ws.removeAllListeners()
+    ws.on('error', (err) => {
+      wsLogger.debug({ err }, 'Connection error')
+      ws.terminate()
     })
 
     ws.on('message', async (message) => {
-      const parsed = await requestSchema.safeParseAsync(parseRequest(message.toString()))
+      const parsed = requestSchema.safeParse(parseRequest(message.toString()))
       if (!parsed.success) {
         wsLogger.error('Invalid request: %s', message)
         send({
@@ -276,26 +244,23 @@ export const createServer = async (handler: Handler, port: number, host?: string
         return
       }
 
-      const { data: req } = parsed
-      if (Array.isArray(req)) {
-        wsLogger.trace({ req }, 'Received batch request')
-        const resp = await Promise.all(req.map(processRequest))
-        send(resp)
-      } else {
-        wsLogger.trace({ req }, 'Received single request')
-        const resp = await processRequest(req)
-        send(resp)
-      }
+      const response = await dispatch(parsed.data, processRequest)
+      if (response !== undefined) send(response)
     })
   })
 
   return {
     addr: `${addressInfo.family === 'IPv6' ? `[${addressInfo.address}]` : addressInfo.address}:${addressInfo.port}`,
     port: addressInfo.port,
-    close: async () => {
-      server.close()
-      server.closeAllConnections()
-      server.unref()
+    close: () => {
+      closing ??= new Promise<void>((resolve, reject) => {
+        server.close((err) => (err ? reject(err) : resolve()))
+        server.closeAllConnections()
+        for (const ws of wss.clients) ws.close(1001, 'Server shutting down')
+      }).then(async () => {
+        await Promise.allSettled(inFlight)
+      })
+      return closing
     },
   }
 }

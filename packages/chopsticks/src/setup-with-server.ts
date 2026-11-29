@@ -18,9 +18,9 @@ export const setupWithServer = async (argv: Config) => {
     ...context,
     addr,
     async close() {
-      await context.chain.close()
-      await context.fetchStorageWorker?.terminate()
       await close()
+      await context.fetchStorageWorker?.terminate()
+      await context.chain.close()
     },
   }
 }
