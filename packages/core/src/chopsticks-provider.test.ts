@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { Api } from './api.js'
 import type { Block } from './blockchain/block.js'
 import { HeadState } from './blockchain/head-state.js'
 import type { Blockchain } from './blockchain/index.js'
@@ -29,20 +30,22 @@ describe('local head subscriptions', () => {
     const head = block('0x01')
     const headState = new HeadState(head)
     const remove = vi.spyOn(headState, 'unsubscribeHead')
-    const provider = new ChopsticksProvider({ head, headState } as Blockchain)
+    const chain = { head, headState }
+    const provider = new ChopsticksProvider(chain as Blockchain)
     const callback = vi.fn()
 
     const id = await provider.subscribe(event, subscribe, [], callback)
-    await vi.advanceTimersByTimeAsync(50)
-    expect(callback).toHaveBeenLastCalledWith(null, expect.objectContaining({ number: '0x01' }))
-
-    await headState.setHead(block('0x02'))
-    expect(callback).toHaveBeenLastCalledWith(null, expect.objectContaining({ number: '0x02' }))
+    expect(callback).not.toHaveBeenCalled()
+    chain.head = block('0x02')
+    await headState.setHead(chain.head)
+    await vi.runAllTimersAsync()
+    expect(callback.mock.calls.map(([, header]) => header.number)).toEqual(['0x01', '0x02'])
     expect(await provider.unsubscribe(event, unsubscribe, id)).toBe(true)
     expect(remove).toHaveBeenCalledWith(id)
     expect(await provider.unsubscribe(event, unsubscribe, id)).toBe(false)
 
     await headState.setHead(block('0x03'))
+    await vi.runAllTimersAsync()
     expect(callback).toHaveBeenCalledTimes(2)
   })
 })
@@ -148,4 +151,20 @@ describe('local storage subscriptions', () => {
     await headState.setHead(first.head)
     expect(first.getMany).toHaveBeenCalledTimes(1)
   })
+})
+
+it('reads child storage in batches from another Chopsticks provider', async () => {
+  const child = `0x3a6368696c645f73746f726167653a64656661756c743a${'ab'.repeat(32)}` as const
+  const present = `${child}01` as const
+  const missing = `${child}02` as const
+  const getMany = vi.fn(async (keys: string[]) => keys.map((key) => (key === present ? '0xff' : undefined)))
+  const getBlock = vi.fn(async (hash: string) => (hash === '0x11' ? { getMany } : undefined))
+  const api = new Api(new ChopsticksProvider({ getBlock } as unknown as Blockchain))
+  expect(await api.getStorageBatch(child, [missing, present, present], '0x11')).toEqual([
+    [missing, null],
+    [present, '0xff'],
+    [present, '0xff'],
+  ])
+  await expect(api.getStorageBatch(child, [present], '0x22')).rejects.toThrow('Block 0x22 not found')
+  expect(getMany.mock.calls).toEqual([[[missing, present, present]]])
 })

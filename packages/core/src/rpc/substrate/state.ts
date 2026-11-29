@@ -3,13 +3,10 @@ import type { HexString } from '@polkadot/util/types'
 
 import type { Block } from '../../blockchain/block.js'
 import { randomId } from '../../blockchain/head-state.js'
-import { defaultLogger } from '../../logger.js'
 import { isPrefixedChildKey, prefixedChildKey, stripChildPrefix } from '../../utils/index.js'
 import type { RuntimeVersion } from '../../wasm-executor/index.js'
 import { buildReadProof } from '../read-proof.js'
-import { type Context, type Handler, ResponseError, type SubscriptionManager } from '../shared.js'
-
-const logger = defaultLogger.child({ name: 'rpc-state' })
+import { type Context, type Handler, orderedNotifications, ResponseError, type SubscriptionManager } from '../shared.js'
 
 /**
  * @param context
@@ -127,20 +124,12 @@ async function subscribeState(
   payload: (head: Block, changes: [string, string | null][]) => unknown,
 ) {
   const id = randomId()
-  const notify = manager.subscribe(event, id, () => chain.headState.unsubscribeStorage(id))
-  let pending: Promise<void> | undefined
+  const enqueue = orderedNotifications(manager, event, id, () => chain.headState.unsubscribeStorage(id))
   try {
-    await chain.headState.subscribeStorage(
-      keys,
-      (head, changes) => {
-        // Send the initial notification after the RPC response, then deliver later heads in order.
-        pending ??= new Promise((resolve) => setTimeout(resolve, 0))
-        pending = pending
-          .then(async () => notify(await payload(head, changes)))
-          .catch((err) => logger.error({ err, event }, 'State subscription notification failed'))
-      },
-      { id, initial: true },
-    )
+    await chain.headState.subscribeStorage(keys, (head, changes) => enqueue(() => payload(head, changes)), {
+      id,
+      initial: true,
+    })
     return id
   } catch (error) {
     manager.unsubscribe(id)
@@ -160,19 +149,34 @@ export const state_unsubscribeStorage: Handler<[string], void> = async (_context
 
 export const state_unsubscribeRuntimeVersion = state_unsubscribeStorage
 
+function validateChildKey(child: HexString) {
+  if (!isPrefixedChildKey(child)) {
+    throw new ResponseError(-32000, 'Client error: Invalid child storage key')
+  }
+}
+
+export const childstate_getStorageEntries: Handler<[HexString, HexString[], HexString?], (HexString | null)[]> = async (
+  context,
+  [child, keys, hash],
+) => {
+  validateChildKey(child)
+  const block = await context.chain.getBlock(hash)
+  if (!block) throw new ResponseError(1, `Block ${hash} not found`)
+  const values = await block.getMany(keys.map((key) => prefixedChildKey(child, key)))
+  return values.map((value) => value ?? null)
+}
+
 /**
  * @param context
  * @param params - [`child`, `key`, `blockhash`]
  *
- * @return storage valuse
+ * @return storage value
  */
 export const childstate_getStorage: Handler<[HexString, HexString, HexString], string | null> = async (
   context,
   [child, key, hash],
 ) => {
-  if (!isPrefixedChildKey(child)) {
-    throw new ResponseError(-32000, 'Client error: Invalid child storage key')
-  }
+  validateChildKey(child)
   const block = await context.chain.getBlock(hash)
   const value = await block?.get(prefixedChildKey(child, key))
   return value || null
@@ -188,9 +192,7 @@ export const childstate_getKeysPaged: Handler<
   [HexString, HexString, number, HexString, HexString],
   HexString[] | undefined
 > = async (context, [child, prefix, pageSize, startKey, hash]) => {
-  if (!isPrefixedChildKey(child)) {
-    throw new ResponseError(-32000, 'Client error: Invalid child storage key')
-  }
+  validateChildKey(child)
   const block = await context.chain.getBlock(hash)
   return block
     ?.getKeysPaged({ prefix: prefixedChildKey(child, prefix), pageSize, startKey: prefixedChildKey(child, startKey) })

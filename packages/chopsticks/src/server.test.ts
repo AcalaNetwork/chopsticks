@@ -110,3 +110,50 @@ it('finishes in-flight RPC work before releasing the server', async () => {
     await server.close()
   }
 })
+
+it('sends the batch response before notifications from its new subscriptions', async () => {
+  const finish = Promise.withResolvers<void>()
+  const subscribed = Promise.withResolvers<void>()
+  const server = await createServer(
+    async ({ method }, manager) => {
+      if (method === 'subscribe') {
+        manager.subscribe('head', 'sub')('first')
+        subscribed.resolve()
+        return 'sub'
+      }
+      await finish.promise
+      return 'done'
+    },
+    0,
+    '127.0.0.1',
+  )
+  try {
+    const ws = new WebSocket(`ws://${server.addr}`)
+    await once(ws, 'open')
+    const received = Promise.withResolvers<void>()
+    const frames: unknown[] = []
+    ws.on('message', (frame) => {
+      frames.push(JSON.parse(frame.toString()))
+      if (frames.length === 2) received.resolve()
+    })
+    ws.send(
+      JSON.stringify([
+        { jsonrpc: '2.0', id: 1, method: 'subscribe' },
+        { jsonrpc: '2.0', id: 2, method: 'read' },
+      ]),
+    )
+    await subscribed.promise
+    finish.resolve()
+    await received.promise
+    expect(frames).toEqual([
+      [
+        { jsonrpc: '2.0', id: 1, result: 'sub' },
+        { jsonrpc: '2.0', id: 2, result: 'done' },
+      ],
+      { jsonrpc: '2.0', method: 'head', params: { result: 'first', subscription: 'sub' } },
+    ])
+  } finally {
+    finish.resolve()
+    await server.close()
+  }
+})

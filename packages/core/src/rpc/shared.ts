@@ -38,6 +38,26 @@ export interface SubscriptionManager {
   unsubscribe: (subid: string) => void
 }
 
+/** Deliver subscription snapshots in head order, starting after local subscribe() resolves. */
+export function orderedNotifications(manager: SubscriptionManager, event: string, id: string, onCancel: () => void) {
+  let active = true
+  let pending: Promise<void> | undefined
+  const notify = manager.subscribe(event, id, () => {
+    active = false
+    onCancel()
+  })
+  return (payload: () => unknown) => {
+    pending ??= new Promise((resolve) => setTimeout(resolve, 0))
+    pending = pending
+      .then(async () => {
+        if (!active) return
+        const data = await payload()
+        if (active) notify(data)
+      })
+      .catch((err) => logger.error({ err, event }, 'Subscription notification failed'))
+  }
+}
+
 export type Handler<TParams = any, TReturn = any> = (
   context: Context,
   params: TParams,

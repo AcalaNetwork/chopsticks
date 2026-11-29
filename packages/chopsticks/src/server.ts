@@ -156,37 +156,14 @@ export const createServer = async (handler: Handler, port: number, host?: string
       }
     }
 
-    const subscriptions: Record<string, (subid: string) => void> = {}
-    const subscriptionManager = {
-      subscribe: (method: string, subid: string, onCancel: () => void = () => {}) => {
-        if (ws.readyState !== WebSocket.OPEN) {
-          onCancel()
-          throw new Error('Connection closed')
-        }
-        subscriptions[subid] = onCancel
-        return (data: object) => {
-          if (subscriptions[subid]) {
-            wsLogger.trace({ method, subid, data: truncate(data) }, 'Subscription notification')
-            send({
-              jsonrpc: '2.0',
-              method,
-              params: {
-                result: data,
-                subscription: subid,
-              },
-            })
-          }
-        }
-      },
-      unsubscribe: (subid: string) => {
-        if (subscriptions[subid]) {
-          subscriptions[subid](subid)
-          delete subscriptions[subid]
-        }
-      },
+    const subscriptions = new Map<string, () => void>()
+    const unsubscribe = (id: string) => {
+      const cancel = subscriptions.get(id)
+      subscriptions.delete(id)
+      cancel?.()
     }
 
-    const processRequest = async (req: RpcRequest) => {
+    const processRequest = async (req: RpcRequest, manager: SubscriptionManager) => {
       wsLogger.trace(
         {
           id: req.id,
@@ -196,7 +173,7 @@ export const createServer = async (handler: Handler, port: number, host?: string
       )
 
       try {
-        const resp = await runHandler(req, subscriptionManager)
+        const resp = await runHandler(req, manager)
         wsLogger.trace(
           {
             id: req.id,
@@ -222,7 +199,7 @@ export const createServer = async (handler: Handler, port: number, host?: string
 
     ws.once('close', () => {
       wsLogger.debug('Connection closed')
-      for (const id of Object.keys(subscriptions)) subscriptionManager.unsubscribe(id)
+      for (const id of subscriptions.keys()) unsubscribe(id)
     })
     ws.on('error', (err) => {
       wsLogger.debug({ err }, 'Connection error')
@@ -244,8 +221,33 @@ export const createServer = async (handler: Handler, port: number, host?: string
         return
       }
 
-      const response = await dispatch(parsed.data, processRequest)
+      // Only subscriptions created by this message wait for its (possibly batched) reply.
+      let deferred: (() => void)[] | undefined = []
+      const manager: SubscriptionManager = {
+        unsubscribe,
+        subscribe(method, id, onCancel = () => {}) {
+          if (ws.readyState !== WebSocket.OPEN) {
+            onCancel()
+            throw new Error('Connection closed')
+          }
+          subscriptions.set(id, onCancel)
+          return (result) => {
+            const publish = () => {
+              if (subscriptions.get(id) === onCancel) {
+                wsLogger.trace({ method, id, data: truncate(result) }, 'Subscription notification')
+                send({ jsonrpc: '2.0', method, params: { result, subscription: id } })
+              }
+            }
+            if (deferred) deferred.push(publish)
+            else publish()
+          }
+        },
+      }
+      const response = await dispatch(parsed.data, (req) => processRequest(req, manager))
       if (response !== undefined) send(response)
+      const queued = deferred
+      deferred = undefined
+      for (const publish of queued) publish()
     })
   })
 

@@ -5,7 +5,7 @@ import type { HexString } from '@polkadot/util/types'
 import type { Block } from '../../blockchain/block.js'
 import { randomId } from '../../blockchain/head-state.js'
 import type { Header } from '../../index.js'
-import { type Handler, logger, ResponseError } from '../shared.js'
+import { type Handler, orderedNotifications, ResponseError } from '../shared.js'
 
 const processHeader = ({ parentHash, number, stateRoot, extrinsicsRoot, digest }: CodecHeader) => {
   return {
@@ -83,17 +83,12 @@ export const chain_getFinalizedHead: Handler<void, HexString> = async (context) 
 }
 
 function subscribeHead(event: string): Handler<void, string> {
-  return async ({ chain }, _params, { subscribe }) => {
+  return async ({ chain }, _params, manager) => {
     const id = randomId()
-    const notify = subscribe(event, id, () => {
-      clearTimeout(initialUpdate)
-      chain.headState.unsubscribeHead(id)
-    })
-    const update = async (head: Block) => notify(processHeader(await head.header))
+    const enqueue = orderedNotifications(manager, event, id, () => chain.headState.unsubscribeHead(id))
+    const update = (head: Block) => enqueue(async () => processHeader(await head.header))
     chain.headState.subscribeHead(update, id)
-    const initialUpdate = setTimeout(() => {
-      void update(chain.head).catch((err) => logger.error({ err, event }, 'Initial head notification failed'))
-    }, 50)
+    update(chain.head)
     return id
   }
 }
