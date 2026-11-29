@@ -2,11 +2,12 @@ import { stringToHex } from '@polkadot/util'
 import type { HexString } from '@polkadot/util/types'
 
 import type { Block } from '../../blockchain/block.js'
+import { randomId } from '../../blockchain/head-state.js'
 import { defaultLogger } from '../../logger.js'
 import { isPrefixedChildKey, prefixedChildKey, stripChildPrefix } from '../../utils/index.js'
 import type { RuntimeVersion } from '../../wasm-executor/index.js'
 import { buildReadProof } from '../read-proof.js'
-import { type Handler, ResponseError } from '../shared.js'
+import { type Context, type Handler, ResponseError, type SubscriptionManager } from '../shared.js'
 
 const logger = defaultLogger.child({ name: 'rpc-state' })
 
@@ -40,8 +41,7 @@ export const state_getMetadata: Handler<[HexString], HexString | null> = async (
  */
 export const state_getStorage: Handler<[HexString, HexString], string | null> = async (context, [key, hash]) => {
   const block = await context.chain.getBlock(hash)
-  const value = (await block?.get(key)) || null
-  return value || null
+  return (await block?.get(key)) ?? null
 }
 
 /**
@@ -78,15 +78,8 @@ export const state_queryStorageAt: Handler<
   if (!block) {
     return []
   }
-  const values = await Promise.all(
-    keys.map(async (key) => [key, await block.get(key).then((val) => val || null)] as [string, string | null]),
-  )
-  return [
-    {
-      block: block.hash,
-      changes: values,
-    },
-  ]
+  const values = await block.getMany(keys)
+  return [{ block: block.hash, changes: keys.map((key, i) => [key, values[i] ?? null]) }]
 }
 
 /**
@@ -126,80 +119,46 @@ export const state_getReadProof: Handler<
   return { at, proof }
 }
 
-/**
- * @return subscription id
- */
-export const state_subscribeRuntimeVersion: Handler<[], string> = async (context, _params, { subscribe }) => {
-  let update = (_block: Block) => {}
-
-  const id = await context.chain.headState.subscribeStorage([stringToHex(':code')], (block) => update(block))
-  const callback = subscribe('state_runtimeVersion', id, () => context.chain.headState.unsubscribeStorage(id))
-
-  update = async (block) => callback(await block.runtimeVersion)
-  ;(async () => {
-    update(context.chain.head)
-  })()
-
-  return id
-}
-
-/**
- * @param context
- * @param params - [`subid`]
- * @param subscriptionManager
- */
-export const state_unsubscribeRuntimeVersion: Handler<[HexString], void> = async (
-  _context,
-  [subid],
-  { unsubscribe },
-) => {
-  unsubscribe(subid)
-}
-
-/**
- * @param context
- * @param params - [`keys`]
- * @param subscriptionManager
- *
- * @return subscription id
- */
-export const state_subscribeStorage: Handler<[string[]], string> = async (context, [keys], { subscribe }) => {
-  let update = (_block: Block, _pairs: [string, string | null][]) => {}
-
-  const id = await context.chain.headState.subscribeStorage(keys, (block, pairs) => update(block, pairs))
-  const callback = subscribe('state_storage', id, () => context.chain.headState.unsubscribeStorage(id))
-
-  update = async (block, pairs) => {
-    logger.trace({ hash: block.hash }, 'state_subscribeStorage')
-    callback({
-      block: block.hash,
-      changes: pairs,
-    })
-  }
-  ;(async () => {
-    const pairs: [string, string | null][] = await Promise.all(
-      (keys as string[]).map(async (key) => {
-        const val = await context.chain.head.get(key)
-        return [key, val || null]
-      }),
+async function subscribeState(
+  { chain }: Context,
+  manager: SubscriptionManager,
+  keys: string[],
+  event: string,
+  payload: (head: Block, changes: [string, string | null][]) => unknown,
+) {
+  const id = randomId()
+  const notify = manager.subscribe(event, id, () => chain.headState.unsubscribeStorage(id))
+  let pending: Promise<void> | undefined
+  try {
+    await chain.headState.subscribeStorage(
+      keys,
+      (head, changes) => {
+        // Send the initial notification after the RPC response, then deliver later heads in order.
+        pending ??= new Promise((resolve) => setTimeout(resolve, 0))
+        pending = pending
+          .then(async () => notify(await payload(head, changes)))
+          .catch((err) => logger.error({ err, event }, 'State subscription notification failed'))
+      },
+      { id, initial: true },
     )
-    callback({
-      block: context.chain.head.hash,
-      changes: pairs,
-    })
-  })()
-
-  return id
+    return id
+  } catch (error) {
+    manager.unsubscribe(id)
+    throw error
+  }
 }
 
-/**
- * @param context
- * @param params - [`subid`]
- * @param subscriptionManager
- */
-export const state_unsubscribeStorage: Handler<[string], void> = async (_context, [subid], { unsubscribe }) => {
-  unsubscribe(subid)
+export const state_subscribeRuntimeVersion: Handler<[], string> = (context, _params, manager) =>
+  subscribeState(context, manager, [stringToHex(':code')], 'state_runtimeVersion', (head) => head.runtimeVersion)
+
+export const state_subscribeStorage: Handler<[string[]], string> = (context, [keys], manager) =>
+  subscribeState(context, manager, keys, 'state_storage', (head, changes) => ({ block: head.hash, changes }))
+
+export const state_unsubscribeStorage: Handler<[string], void> = async (_context, [id], { unsubscribe }) => {
+  unsubscribe(id)
 }
+
+export const state_unsubscribeRuntimeVersion = state_unsubscribeStorage
 
 /**
  * @param context
