@@ -26,8 +26,8 @@ it('binds the next available port and closes active subscriptions on shutdown', 
       expect(JSON.parse(message.toString()).result).toBe('subscription')
       const closed = once(ws, 'close')
       await server.close()
-      expect((await closed)[0]).toBe(1001)
       expect(cancel).toHaveBeenCalledTimes(1)
+      expect((await closed)[0]).toBe(1001)
     } finally {
       await server.close()
     }

@@ -255,13 +255,18 @@ export const createServer = async (handler: Handler, port: number, host?: string
     addr: `${addressInfo.family === 'IPv6' ? `[${addressInfo.address}]` : addressInfo.address}:${addressInfo.port}`,
     port: addressInfo.port,
     close: () => {
-      closing ??= new Promise<void>((resolve, reject) => {
-        server.close((err) => (err ? reject(err) : resolve()))
-        server.closeAllConnections()
-        for (const ws of wss.clients) ws.close(1001, 'Server shutting down')
-      }).then(async () => {
+      closing ??= (async () => {
+        const httpClosed = new Promise<void>((resolve, reject) => {
+          server.close((err) => (err ? reject(err) : resolve()))
+          server.closeAllConnections()
+        })
+        const webSocketsClosed = new Promise<void>((resolve, reject) => {
+          wss.close((err) => (err ? reject(err) : resolve()))
+          for (const ws of wss.clients) ws.close(1001, 'Server shutting down')
+        })
+        await Promise.all([httpClosed, webSocketsClosed])
         await Promise.allSettled(inFlight)
-      })
+      })()
       return closing
     },
   }
