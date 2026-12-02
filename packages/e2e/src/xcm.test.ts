@@ -1,10 +1,10 @@
-import { setStorage } from '@acala-network/chopsticks-core'
+import { connectVertical, setStorage } from '@acala-network/chopsticks-core'
 import type { DownwardMessage } from '@acala-network/chopsticks-core/blockchain/txpool.js'
 import { connectDownward } from '@acala-network/chopsticks-core/xcm/downward.js'
 import { connectUpward } from '@acala-network/chopsticks-core/xcm/upward.js'
-import { describe, it } from 'vitest'
+import { describe, expect, it } from 'vitest'
 
-import { check, checkSystemEvents, testingPairs } from './helper.js'
+import { check, checkSystemEvents, setupContext, testingPairs } from './helper.js'
 import networks, { type Network } from './networks.js'
 
 const downwardMessages: DownwardMessage[] = [
@@ -40,6 +40,36 @@ describe('XCM', async () => {
       }
     }
   }
+
+  it('connectVertical forwards paged downward messages from Westend to Asset Hub', async ({ onTestFinished }) => {
+    const db = !process.env.RUN_TESTS_WITHOUT_DB ? 'e2e-tests-db.sqlite' : undefined
+    const relay = await setupContext({ endpoint: 'https://westend-rpc.polkadot.io', blockNumber: 34_007_409, db })
+    onTestFinished(relay.teardown)
+    const assetHub = await setupContext({
+      endpoint: 'https://westend-asset-hub-rpc.polkadot.io',
+      blockNumber: 20_151_936,
+      db,
+    })
+    onTestFinished(assetHub.teardown)
+
+    expect(relay.api.query.dmp.downwardMessageQueues).toBeUndefined()
+    await connectVertical(relay.chain, assetHub.chain)
+
+    // Seed a page on the next finalized relay block before advancing the fork to it.
+    const nextHash = '0xd65facaccb2ef630502781f48a3df41bd0ab2182b8c982d5ea75b51133d64338'
+    const message = { sentAt: relay.chain.head.number + 1, msg: '0x0500' }
+    await relay.dev.setStorage(
+      {
+        Dmp: {
+          DownwardMessageQueueMeta: [[[1000], { firstFull: 0, firstFree: 1 }]],
+          DownwardMessageQueuePages: [[[1000, 0], message]],
+        },
+      },
+      nextHash,
+    )
+    await relay.dev.setHead(nextHash)
+    expect(assetHub.chain.txPool.dmp).toEqual([message])
+  })
 
   it('Acala handles downward messages', async () => {
     await withNetwork(networks.acala, async (acala) => {
