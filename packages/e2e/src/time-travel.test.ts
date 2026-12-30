@@ -14,6 +14,13 @@ describe.each(['polkadot', 'acala'])('Can time-travel on %s', async (name) => {
 
     expect(await getCurrentTimestamp(chain.head)).eq(BigInt(timestamp))
 
+    const meta = await chain.head.meta
+    if (meta.consts.babe) {
+      const read = async (query: any) => Number(await chain.head.read('u64', query))
+      const slots = (await read(meta.query.babe.currentSlot)) - (await read(meta.query.babe.genesisSlot))
+      expect(await read(meta.query.babe.epochIndex)).eq(Math.floor(slots / Number(meta.consts.babe.epochDuration)))
+    }
+
     // can build block successfully
     await ws.send('dev_newBlock', [])
 
