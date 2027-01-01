@@ -26,7 +26,7 @@ export const timeTravel = async (chain: Blockchain, timestamp: number) => {
     // new epoch
     const epochDuration = (meta.consts.babe.epochDuration as any as BN).toNumber()
     const genesisSlot = ((await chain.head.read('u64', meta.query.babe.genesisSlot)) as any as BN).toNumber()
-    const newEpoch = Math.floor((newSlot - genesisSlot) / epochDuration)
+    const newEpoch = Math.floor(Math.max(0, newSlot - genesisSlot) / epochDuration)
     storage.push([
       compactHex(meta.query.babe.epochIndex()),
       u8aToHex(meta.registry.createType('u64', newEpoch).toU8a()),
