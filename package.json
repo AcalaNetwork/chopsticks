@@ -45,7 +45,7 @@
 		"@vitest/coverage-v8": "^5.1.2",
 		"@vitest/ui": "^5.1.0",
 		"esbuild": "0.28.2",
-		"glob": "^14.0.6",
+		"glob": "^15.0.19",
 		"husky": "^9.1.7",
 		"semver": "^7.8.6",
 		"ts-node": "^10.9.2",
