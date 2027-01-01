@@ -20,7 +20,7 @@
 		"@acala-network/chopsticks": "workspace:*",
 		"@acala-network/chopsticks-core": "workspace:*",
 		"@polkadot-labs/hdkd": "^0.0.32",
-		"@polkadot-labs/hdkd-helpers": "^0.0.34",
+		"@polkadot-labs/hdkd-helpers": "^0.0.37",
 		"@polkadot/api": "^17.0.2",
 		"@polkadot/api-base": "^17.0.2",
 		"@polkadot/keyring": "^14.0.3",
