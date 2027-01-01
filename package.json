@@ -57,7 +57,7 @@
 		"vite": "^8.4.0",
 		"vite-tsconfig-paths": "^6.1.1",
 		"vitepress": "^1.6.4",
-		"vitest": "^5.1.1",
+		"vitest": "^5.1.2",
 		"wasm-pack": "^0.15.1"
 	}
 }
